@@ -453,15 +453,24 @@ def cmd_chew(markdown_source: str = "-", merge: bool = False):
     save_bone_map(plan, bone_map_path)
 
     if config:
+        # config["base_url"] wins even when last_sniff_url is missing. Never copy
+        # the docs origin from last_sniff_url into bark_config as the API host.
+        base_url = (config.get("base_url") or "").strip().rstrip("/")
         save_bark_config(
             pug_dir,
-            base_url=config.get("base_url") or (pug_dir / "last_sniff_url").read_text(encoding="utf-8").strip() if (pug_dir / "last_sniff_url").exists() else "https://api.example.com",
+            base_url=base_url,
             auth_type=config.get("auth_type", "none"),
             api_key_env=config.get("api_key_env", "API_KEY"),
             auth_header=config.get("auth_header"),
         )
-        if config.get("base_url"):
-            (pug_dir / "last_sniff_url").write_text(config["base_url"], encoding="utf-8")
+        if base_url:
+            (pug_dir / "last_sniff_url").write_text(base_url, encoding="utf-8")
+        else:
+            console.print(
+                "[dim]The docs did not specify an API base URL. "
+                f"Set [bold]base_url[/] in [bold]{pug_dir / 'bark_config.json'}[/] before [bold]pug bark[/]. "
+                "The sniff URL is the docs site, not the API.[/]"
+            )
 
     rows = plan_to_bone_map_rows(plan)
     table = Table(
@@ -485,15 +494,12 @@ def cmd_chew(markdown_source: str = "-", merge: bool = False):
     if do_merge:
         console.print(f"[dim]Merged [bold]{len(rows)}[/] commands. Run [bold]pug bark[/] to regenerate the CLI. 🦴[/]")
     else:
-        base_hint = ""
-        if (pug_dir / "last_sniff_url").exists():
-            base_hint = (pug_dir / "last_sniff_url").read_text(encoding="utf-8").strip()
         if config and config.get("base_url"):
             console.print(f"[dim]Insights: [bold]{len(rows)}[/] commands · API base URL from docs: [bold]{config['base_url']}[/][/]")
             if config.get("auth_type") != "none":
                 console.print(f"[dim]Auth from docs: [bold]{config['auth_type']}[/] (header: {config.get('auth_header', '')}, env: {config.get('api_key_env', '')})[/]")
         else:
-            console.print(f"[dim]Insights: [bold]{len(rows)}[/] commands · base URL: [bold]{base_hint or '(set in bark)'}[/][/]")
+            console.print(f"[dim]Insights: [bold]{len(rows)}[/] commands · base URL: [bold](set in bark)[/][/]")
         console.print(f"[dim]Run [bold]pug bark[/] to verify (smell test) and generate the CLI + agent docs. 🦴[/]")
     console.print(f"[dim]Bone map: [bold]{_pug_project_dir(project)}/[/].[/]")
     console.print(f"[{SUCCESS}]Huff! I did it. Where's my treat?[/]")

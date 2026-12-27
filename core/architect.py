@@ -5,6 +5,7 @@ CHEW phase: AI interprets Markdown API docs and suggests a CLI structure (the "B
 Output is a JSON Bone Map, persisted and displayed in a Rich Table.
 """
 
+import inspect
 import json
 import os
 import re
@@ -20,7 +21,21 @@ NO_KEY_MESSAGE = "No Anthropic API key found. Set ANTHROPIC_API_KEY in your envi
 # Model used for chew, merge, refine and key validation. Override with PUG_MODEL
 # (environment variable or a PUG_MODEL= line in ./.env).
 # Source: https://docs.claude.com/en/docs/about-claude/models/overview
-DEFAULT_MODEL = "claude-sonnet-5-5"
+DEFAULT_MODEL = "claude-sonnet-5-6"
+
+# Current Claude models count thinking tokens toward max_tokens. The Python SDK
+# also refuses non-streaming max_tokens above 21,333, so stay under that.
+CHEW_MAX_TOKENS = 16384
+# Enough room for a short "OK" after adaptive thinking at low effort.
+KEY_CHECK_MAX_TOKENS = 1024
+# Anthropic SDK 2.25.0 messages.create accepts output_config={"effort": ...}.
+CHEW_EFFORT = "medium"
+KEY_CHECK_EFFORT = "low"
+
+TRUNCATED_MESSAGE = (
+    "The model reply was cut off because it hit the output token limit (stop_reason=max_tokens). "
+    "The Bone Map would be incomplete. Try again, or chew a shorter docs page."
+)
 
 
 def get_model(env_path: Optional[Path] = None) -> str:
@@ -61,6 +76,49 @@ def _load_api_key(env_path: Optional[Path] = None) -> str:
     if not key:
         raise PugError(NO_KEY_MESSAGE)
     return key
+
+
+def _response_text(response: Any) -> str:
+    """Join text blocks; skip thinking blocks (they have no .text)."""
+    text = ""
+    for block in getattr(response, "content", None) or []:
+        if hasattr(block, "text"):
+            text += block.text
+        elif isinstance(block, dict) and block.get("type") == "text":
+            text += block.get("text", "")
+    return text.strip()
+
+
+def _fail_if_truncated(response: Any) -> None:
+    if getattr(response, "stop_reason", None) == "max_tokens":
+        raise ValueError(TRUNCATED_MESSAGE)
+
+
+def _create_message(client: Any, *, max_tokens: int, effort: str, fail_if_truncated: bool = True, **kwargs: Any) -> Any:
+    """Call messages.create with a token budget and output_config.effort.
+
+    Bind against the installed SDK first so an older client that does not accept
+    output_config raises a clear error instead of a TypeError from the call.
+    """
+    call_kwargs = dict(kwargs)
+    call_kwargs["max_tokens"] = max_tokens
+    create = client.messages.create
+    try:
+        params = inspect.signature(create).parameters
+    except (TypeError, ValueError):
+        params = {}
+    accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    if "output_config" in params or accepts_var_kw or not params:
+        call_kwargs["output_config"] = {"effort": effort}
+    elif params:
+        raise PugError(
+            "This Anthropic SDK cannot set output_config.effort. "
+            "Upgrade with: pip install -U 'anthropic>=2'"
+        )
+    response = create(**call_kwargs)
+    if fail_if_truncated:
+        _fail_if_truncated(response)
+    return response
 
 
 CHEW_SYSTEM = """You are a CLI architect. Given API documentation in Markdown, you produce a "Bone Map": a JSON array of CLI commands that map to the API.
@@ -137,19 +195,15 @@ def chew(markdown: str, api_key: Optional[str] = None, env_path: Optional[Path] 
         "If the docs specify an API server URL or auth (header name, Bearer), output BASE_URL / AUTH_TYPE / AUTH_HEADER / AUTH_ENV lines first, then the JSON array.\n\n"
         "---\n" + markdown
     )
-    response = client.messages.create(
+    response = _create_message(
+        client,
         model=get_model(env_path),
-        max_tokens=2048,
+        max_tokens=CHEW_MAX_TOKENS,
+        effort=CHEW_EFFORT,
         system=CHEW_SYSTEM,
         messages=[{"role": "user", "content": user_content}],
     )
-    text = ""
-    for block in response.content:
-        if hasattr(block, "text"):
-            text += block.text
-        elif isinstance(block, dict) and block.get("type") == "text":
-            text += block.get("text", "")
-    text = text.strip()
+    text = _response_text(response)
     if not text:
         raise ValueError(
             "Pug got an empty response from the model. The sniffed docs might be too short—try a URL with more API endpoints, or sniff again."
@@ -218,19 +272,15 @@ def chew_merge(
         "---\n"
         + markdown
     )
-    response = client.messages.create(
+    response = _create_message(
+        client,
         model=get_model(env_path),
-        max_tokens=2048,
+        max_tokens=CHEW_MAX_TOKENS,
+        effort=CHEW_EFFORT,
         system=CHEW_MERGE_SYSTEM,
         messages=[{"role": "user", "content": user_content}],
     )
-    text = ""
-    for block in response.content:
-        if hasattr(block, "text"):
-            text += block.text
-        elif isinstance(block, dict) and block.get("type") == "text":
-            text += block.get("text", "")
-    text = text.strip()
+    text = _response_text(response)
     if not text:
         raise ValueError("Pug got an empty response during merge. Try again.")
     for candidate in [
@@ -309,19 +359,15 @@ def refine_turn(
     client = anthropic.Anthropic(api_key=key)
     system = REFINE_SYSTEM.replace("{bone_map_json}", json.dumps(bone_map, indent=2))
     messages = conversation_history + [{"role": "user", "content": user_message}]
-    response = client.messages.create(
+    response = _create_message(
+        client,
         model=get_model(env_path),
-        max_tokens=2048,
+        max_tokens=CHEW_MAX_TOKENS,
+        effort=CHEW_EFFORT,
         system=system,
         messages=messages,
     )
-    text = ""
-    for block in response.content:
-        if hasattr(block, "text"):
-            text += block.text
-        elif isinstance(block, dict) and block.get("type") == "text":
-            text += block.get("text", "")
-    text = text.strip()
+    text = _response_text(response)
     # Extract ```json ... ``` if present
     updated = None
     match = re.search(r"```(?:json)?\s*([\s\S]*?)```", text)
@@ -346,9 +392,15 @@ def validate_anthropic_key(env_path: Optional[Path] = None, api_key: Optional[st
     """PANT: Test if the Anthropic API key is valid (a treat or a trick?). Raises anthropic errors on failure."""
     key = api_key or _load_api_key(env_path)
     client = anthropic.Anthropic(api_key=key)
-    client.messages.create(
+    # Sonnet 5.6 rejects thinking={"type": "disabled"} with a 400, so keep a
+    # Messages call and give it a budget that can finish after thinking.
+    # A 200 is enough to prove the key; do not fail init on truncation.
+    _create_message(
+        client,
         model=get_model(env_path),
-        max_tokens=10,
+        max_tokens=KEY_CHECK_MAX_TOKENS,
+        effort=KEY_CHECK_EFFORT,
         messages=[{"role": "user", "content": "Say OK"}],
+        fail_if_truncated=False,
     )
     return True
