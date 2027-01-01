@@ -10,7 +10,7 @@ Scrapes one docs URL, asks Claude for a command map, and generates a thin local 
 - **Go** to build the generated CLI ([install Go](https://go.dev/dl/)). Without Go, `pug bark` still writes the Go source and docs but exits with an error because there's no binary.
 - **Chromium for Playwright** (used by `pug sniff`). This is a separate step; see Install.
 - **Anthropic API key** for `pug chew` and `pug refine`. Set `ANTHROPIC_API_KEY` in your environment, or save it with `pug init` (validated first, then written to `./.env`). The environment variable wins over `.env`.
-- **Model** (optional): Pug uses `claude-sonnet-5-5` by default. Set `PUG_MODEL` (env var or `.env`) to use a different Claude model id.
+- **Model** (optional): Pug uses `claude-sonnet-5-6` by default. Set `PUG_MODEL` (env var or `.env`) to use a different Claude model id.
 
 ## Install
 
@@ -154,7 +154,7 @@ The binary lives at `bones/<bone>/cli/bin/<bone>`. Run it through `pug run` (whi
 ## Config
 
 - **API key:** `ANTHROPIC_API_KEY` in your environment, or in `./.env` (written by `pug init`; see `.env.example`).
-- **Model:** `PUG_MODEL` in your environment or `.env` (default `claude-sonnet-5-5`).
+- **Model:** `PUG_MODEL` in your environment or `.env` (default `claude-sonnet-5-6`).
 - **Runtime:** the active bone is stored in `bones/current`. Each bone's data lives in `bones/<name>/` (bone_map.json, last_sniff.md, bark_config.json), and the generated output in `bones/<name>/cli/`. `bones/` is gitignored.
 
 MCP server output is not supported.

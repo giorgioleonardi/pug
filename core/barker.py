@@ -108,27 +108,43 @@ BARK_CONFIG_PATH = Path("bones") / "bark_config.json"  # legacy fallback; per-bo
 LAST_SNIFF_URL_PATH = Path("bones") / "last_sniff_url"
 
 
+MISSING_BASE_URL_MESSAGE = (
+    "No API base URL is set. The sniffed docs URL is the documentation site, not the API host. "
+    "Set base_url in {path} (for example after pug chew writes BASE_URL), then run pug bark again."
+)
+
+
 def load_bark_config(pug_dir: Path) -> dict[str, Any]:
-    """Load bark config; merge with last_sniff_url if present."""
+    """Load bark config. Does not treat last_sniff_url (the docs origin) as the API host."""
     base_url = None
     auth_type = "none"
     api_key_env = "API_KEY"
     auth_header = "X-API-Key"
 
-    if (pug_dir / "last_sniff_url").exists():
-        base_url = (pug_dir / "last_sniff_url").read_text(encoding="utf-8").strip()
     config_path = pug_dir / "bark_config.json"
     if config_path.exists():
+        raw = config_path.read_text(encoding="utf-8")
         try:
-            data = json.loads(config_path.read_text(encoding="utf-8"))
-            base_url = data.get("base_url") or base_url
-            auth_type = data.get("auth_type", "none")
-            api_key_env = data.get("api_key_env", "API_KEY")
-            auth_header = data.get("auth_header", "X-API-Key")
-        except Exception:
-            pass
+            data = json.loads(raw)
+        except json.JSONDecodeError as e:
+            raise ValueError(
+                f"Invalid bark_config.json at {config_path}: {e}. "
+                "Fix the JSON or delete the file and run pug chew again."
+            ) from e
+        if not isinstance(data, dict):
+            raise ValueError(
+                f"Invalid bark_config.json at {config_path}: expected a JSON object, got {type(data).__name__}."
+            )
+        value = data.get("base_url")
+        if isinstance(value, str) and value.strip():
+            base_url = value.strip().rstrip("/")
+        auth_type = data.get("auth_type", "none")
+        api_key_env = data.get("api_key_env", "API_KEY")
+        auth_header = data.get("auth_header", "X-API-Key")
+    if not base_url:
+        raise ValueError(MISSING_BASE_URL_MESSAGE.format(path=config_path))
     return {
-        "base_url": base_url or "https://api.example.com",
+        "base_url": base_url,
         "auth_type": auth_type,
         "api_key_env": api_key_env,
         "auth_header": auth_header,
@@ -160,30 +176,38 @@ def smell_test(
 ) -> tuple[bool, str, str]:
     """
     Run a real GET request against the API to verify base_url and auth.
-    Picks the first GET entry that has no path params (or uses id=1).
+    Scans every GET for a param-free path, then falls back to the first
+    parameterized GET with each path param set to 1.
     auth_header: for api_key_header, the header name (e.g. X-Subscription-Token). Default X-API-Key.
     Returns (success, error_message, url_tested).
     """
     if not requests:
         raise RuntimeError("The smell test needs the requests package. Run: pip install requests")
     base_url = base_url.rstrip("/")
-    # Prefer a simple GET without path params
     get_entries = [e for e in bone_map if (e.get("method") or "GET").upper() == "GET"]
+    chosen_path = None
+    request_path = None
     for entry in get_entries:
-        path = entry.get("path", "")
-        param_names = _path_param_names(path)
-        if not param_names:
-            # Simple path like /posts
-            url = urljoin(base_url + "/", path.lstrip("/"))
+        path = entry.get("path", "") or ""
+        if not _path_param_names(path):
+            chosen_path = path
+            request_path = path
             break
-        # Use first GET with path param and substitute 1
-        url = path
-        for p in param_names:
-            url = url.replace("{" + p + "}", "1", 1)
-        url = urljoin(base_url + "/", url.lstrip("/"))
-        break
-    else:
+    if request_path is None:
+        for entry in get_entries:
+            path = entry.get("path", "") or ""
+            param_names = _path_param_names(path)
+            if param_names:
+                chosen_path = path
+                request_path = path
+                for p in param_names:
+                    request_path = request_path.replace("{" + p + "}", "1", 1)
+                break
+    if request_path is None:
         return True, "", ""  # no GET to test
+
+    url = urljoin(base_url + "/", request_path.lstrip("/"))
+    path = chosen_path or ""
 
     # Many search APIs require e.g. ?q=; avoid 422 on smell test
     if "search" in path.lower() and "?" not in url:
