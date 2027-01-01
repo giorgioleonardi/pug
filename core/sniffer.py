@@ -1,19 +1,26 @@
-"""Sniff a URL with Playwright: strip nav/footer, return clean Markdown."""
+"""Sniff a URL with Playwright: wait until the page is ready, strip chrome, return clean Markdown."""
 
+import re
 import threading
 import time
 from typing import Callable, Optional
-
-# Seconds to wait after load for JS-rendered API docs (e.g. OpenAPI/Swagger UIs)
-SNIFF_WAIT_AFTER_LOAD = 3
-
 from urllib.parse import urlparse
 
 import html2text
 from playwright.sync_api import Error as PlaywrightError
+from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 from playwright.sync_api import sync_playwright
 
 from core.errors import PugError
+
+# Navigation timeout (goto wait_until=load). Matches the previous 30s budget.
+SNIFF_GOTO_TIMEOUT_MS = 30000
+# After load, wait for network idle so late XHR/fetch docs can finish rendering.
+SNIFF_NETWORKIDLE_TIMEOUT_MS = 10000
+# If the page never goes idle (polling, websockets), keep whatever is already painted.
+SNIFF_IDLE_FALLBACK_MS = 500
+# If chrome stripping leaves this little text, keep the unstripped page instead.
+SNIFF_NEARLY_EMPTY_CHARS = 40
 
 # Chromium network errors -> what to tell the user
 _NET_ERRORS = {
@@ -28,6 +35,13 @@ _NET_ERRORS = {
     "ERR_CERT_": "TLS certificate error",
     "ERR_SSL_": "TLS error",
 }
+
+_CONTENT_JS = """
+() => {
+  var el = document.querySelector('main') || document.querySelector('article') || document.body;
+  return el ? el.innerHTML : (document.body ? document.body.innerHTML : '');
+}
+"""
 
 
 def check_url(url: str) -> None:
@@ -54,13 +68,26 @@ def _translate_playwright_error(e: Exception, url: str) -> PugError:
     return PugError(f"Couldn't load {url}: {first_line}")
 
 
+def _visible_text_len(html: str) -> int:
+    """Rough character count of HTML with tags stripped; used to detect empty strip results."""
+    text = re.sub(r"(?is)<(script|style|noscript)[^>]*>.*?</\1>", " ", html or "")
+    text = re.sub(r"(?s)<[^>]+>", " ", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    return len(text)
+
+
 def _remove_trash(page) -> None:
-    """Remove nav, footer, and other clutter from the page via Playwright."""
+    """Remove nav, header, footer, sidebars, cookie banners, and script/style clutter."""
     selectors = [
         "nav", "header", "footer",
-        "[role='navigation']", "[role='banner']",
+        "[role='navigation']", "[role='banner']", "[role='contentinfo']",
         "aside", "script", "style", "noscript", "iframe",
         ".nav", ".navbar", ".footer", ".sidebar",
+        "#cookie-banner", "#cookie-consent", "#cookiebanner",
+        ".cookie-banner", ".cookie-consent", ".cookie-notice",
+        "[id*='cookie-banner']", "[class*='cookie-banner']",
+        "#onetrust-banner-sdk", ".cc-window", ".cc-banner",
+        "[aria-label='cookieconsent']",
     ]
     page.evaluate(
         """(selectors) => {
@@ -72,6 +99,28 @@ def _remove_trash(page) -> None:
         }""",
         selectors,
     )
+
+
+def _page_html(page) -> str:
+    return page.evaluate(_CONTENT_JS) or ""
+
+
+def _wait_until_ready(page) -> None:
+    """Wait for load (already done by goto) then networkidle; short pause if never idle."""
+    try:
+        page.wait_for_load_state("networkidle", timeout=SNIFF_NETWORKIDLE_TIMEOUT_MS)
+    except PlaywrightTimeoutError:
+        page.wait_for_timeout(SNIFF_IDLE_FALLBACK_MS)
+
+
+def _html_to_markdown(content: str) -> str:
+    if not content or not content.strip():
+        return ""
+    h2t = html2text.HTML2Text()
+    h2t.ignore_links = False
+    h2t.ignore_images = False
+    h2t.body_width = 0
+    return h2t.handle(content).strip()
 
 
 def _sniff_impl(url: str) -> str:
@@ -87,33 +136,22 @@ def _sniff_page(url: str) -> str:
         browser = p.chromium.launch(headless=True)
         try:
             page = browser.new_page()
-            # Wait for load so JS-rendered API docs have time to appear
-            response = page.goto(url, wait_until="load", timeout=30000)
+            response = page.goto(url, wait_until="load", timeout=SNIFF_GOTO_TIMEOUT_MS)
             if response is not None and response.status >= 400:
                 raise PugError(f"{url} returned {response.status}{' ' + response.status_text if response.status_text else ''}.")
-            # Give dynamic content (e.g. OpenAPI/Swagger UIs) a moment to render
-            time.sleep(SNIFF_WAIT_AFTER_LOAD)
+            _wait_until_ready(page)
+            unstripped = _page_html(page)
             _remove_trash(page)
-            # Prefer main content: main, article, or body
-            content = page.evaluate(
-                """
-                () => {
-                  var el = document.querySelector('main') || document.querySelector('article') || document.body;
-                  return el ? el.innerHTML : document.body.innerHTML;
-                }
-                """
-            )
+            stripped = _page_html(page)
+            # Prefer lean Markdown, but keep the original page if stripping wiped the docs.
+            if _visible_text_len(stripped) < SNIFF_NEARLY_EMPTY_CHARS and _visible_text_len(unstripped) > _visible_text_len(stripped):
+                content = unstripped
+            else:
+                content = stripped if stripped and stripped.strip() else unstripped
         finally:
             browser.close()
 
-    if not content or not content.strip():
-        return ""
-
-    h2t = html2text.HTML2Text()
-    h2t.ignore_links = False
-    h2t.ignore_images = False
-    h2t.body_width = 0
-    return h2t.handle(content).strip()
+    return _html_to_markdown(content)
 
 
 def sniff(

@@ -30,9 +30,28 @@ def _flag_to_param_name(flag: str) -> str:
     return flag.lstrip("-").replace("-", "_")
 
 
+def _norm_param_key(name: str) -> str:
+    """Compare path params and flags ignoring case and separators: userId == user-id == user_id."""
+    return re.sub(r"[^a-z0-9]", "", name.lower())
+
+
 def _path_param_names(path: str) -> list[str]:
     """Extract {id}, {userId} etc. from path in order."""
     return re.findall(r"\{(\w+)\}", path)
+
+
+def _match_path_flags(path_param_names: list[str], flags: list[str]) -> tuple[list[str], list[str]]:
+    """Assign flags to path params by name, not list position. Unmatched flags stay query/body."""
+    remaining = list(flags)
+    param_names: list[str] = []
+    for pname in path_param_names:
+        target = _norm_param_key(pname)
+        match_at = next((i for i, flag in enumerate(remaining) if _norm_param_key(_flag_to_param_name(flag)) == target), None)
+        if match_at is not None:
+            param_names.append(_flag_to_param_name(remaining.pop(match_at)))
+        else:
+            param_names.append(pname.replace("-", "_"))
+    return param_names, remaining
 
 
 def _build_method_info(entry: dict[str, Any]) -> dict[str, Any]:
@@ -45,15 +64,7 @@ def _build_method_info(entry: dict[str, Any]) -> dict[str, Any]:
     method_name = _command_to_method_name(command)
     path_param_names = _path_param_names(path)
 
-    param_names: list[str] = []
-    for i, pname in enumerate(path_param_names):
-        if i < len(flags):
-            param_names.append(_flag_to_param_name(flags[i]))
-        else:
-            param_names.append(pname.replace("-", "_"))
-
-    path_flag_count = len(path_param_names)
-    query_flags = flags[path_flag_count:] if len(flags) > path_flag_count else []
+    param_names, query_flags = _match_path_flags(path_param_names, flags)
 
     # Optional Bone Map fields (older maps without them still work):
     #   "api_names": {"--user-id": "userId", "--limit": "_limit"}  flag -> exact API parameter name
@@ -290,9 +301,9 @@ def generate_go_project(
     # go.mod
     (out_dir / "go.mod").write_text(f"""module {cli_name}
 
-go 1.21
+go 1.26.0
 
-require github.com/spf13/cobra v1.8.0
+require github.com/spf13/cobra v1.10.2
 """, encoding="utf-8")
 
     # main.go
@@ -321,16 +332,20 @@ import (
 \t"net/http"
 \t"os"
 \t"strings"
+\t"time"
 
 \t"github.com/spf13/cobra"
 )
 
+const defaultTimeoutSec = 30
+
 var (
-\tbaseURL   string
-\tbearer    string
-\tapiKey    string
-\tbasicAuth string
-\tauthType  string
+\tbaseURL    string
+\tbearer     string
+\tapiKey     string
+\tbasicAuth  string
+\tauthType   string
+\ttimeoutSec int
 )
 
 var rootCmd = &cobra.Command{{
@@ -349,6 +364,7 @@ func init() {{
 \trootCmd.PersistentFlags().StringVar(&apiKey, "api-key", "", "API key / token (env {api_key_env})")
 \trootCmd.PersistentFlags().StringVar(&basicAuth, "basic-auth", "", "Basic auth username:password (env {api_key_env})")
 \trootCmd.PersistentFlags().StringVar(&authType, "auth", getEnv("{env_prefix}_AUTH", "{_go_escape(auth_type)}"), "Auth: none, bearer, api_key_header, basic (env {env_prefix}_AUTH)")
+\trootCmd.PersistentFlags().IntVar(&timeoutSec, "timeout", defaultTimeoutSec, "HTTP client timeout in seconds (default 30)")
 }}
 
 func getEnv(key, def string) string {{
@@ -396,7 +412,12 @@ func doRequest(method, path string, query map[string]string, body []byte) (*http
 \t\t}}
 \t}}
 \treq.URL.RawQuery = q.Encode()
-\treturn http.DefaultClient.Do(req)
+\tseconds := timeoutSec
+\tif seconds <= 0 {{
+\t\tseconds = defaultTimeoutSec
+\t}}
+\tclient := &http.Client{{Timeout: time.Duration(seconds) * time.Second}}
+\treturn client.Do(req)
 }}
 
 // decodeJSON parses s as a single JSON value, keeping numbers exact.
@@ -629,6 +650,7 @@ def _output_contract(cli_name: str, base_url: str, env_prefix: str, auth_type: s
     lines += [
         "- **stdout:** only the response body (JSON is pretty-printed and stays valid JSON), so `| jq` works.",
         "- **stderr:** the HTTP status line (e.g. `200 OK`), error bodies for 4xx/5xx, and usage/network errors.",
+        "- **Timeout:** HTTP calls abort after 30s by default; override with `--timeout` (seconds).",
         "- **Exit codes:** `0` on success (2xx); `1` on HTTP 4xx/5xx, network errors, invalid `--data`, or a missing required flag.",
         "- **JSON bodies:** POST/PUT/PATCH send `Content-Type: application/json`. Field flag values that parse as JSON "
         "(numbers, `true`/`false`, `null`, objects, arrays) are sent as JSON; anything else is sent as a string.",
